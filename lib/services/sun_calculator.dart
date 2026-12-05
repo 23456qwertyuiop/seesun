@@ -301,3 +301,93 @@ List<DailyTrendPoint> computeFallbackWeeklyTrend(
     );
   });
 }
+
+class ManhattanhengeDateMatch {
+  final String dateStr;
+  final String azimuthStr;
+  final double diffDeg;
+
+  const ManhattanhengeDateMatch({
+    required this.dateStr,
+    required this.azimuthStr,
+    required this.diffDeg,
+  });
+}
+
+List<ManhattanhengeDateMatch> findManhattanhengeDates({
+  required double lat,
+  required double targetAzimuth,
+  required bool isSunrise,
+  double toleranceDeg = 1.6,
+}) {
+  final now = DateTime.now();
+  final yearStart = DateTime(now.year, 1, 1);
+  const rad = math.pi / 180.0;
+
+  final dailyDiffs = <({DateTime date, double az, double diff})>[];
+  for (int doy = 1; doy <= 365; doy++) {
+    final decl = 23.45 * math.sin(rad * (360.0 / 365.0) * (284 + doy));
+    final cosAz = math.sin(decl * rad) / math.cos(lat * rad);
+    final azBase = math.acos(cosAz.clamp(-1.0, 1.0)) / rad;
+    final az = isSunrise ? azBase : (360.0 - azBase);
+    var diff = (az - targetAzimuth).abs();
+    if (diff > 180) diff = 360 - diff;
+    dailyDiffs.add((
+      date: yearStart.add(Duration(days: doy - 1)),
+      az: az,
+      diff: diff,
+    ));
+  }
+
+  // Group consecutive matching days and pick the best local minimum per window
+  final results = <ManhattanhengeDateMatch>[];
+  int i = 0;
+  while (i < dailyDiffs.length) {
+    if (dailyDiffs[i].diff <= toleranceDeg) {
+      var best = dailyDiffs[i];
+      int j = i + 1;
+      while (j < dailyDiffs.length && dailyDiffs[j].diff <= toleranceDeg) {
+        if (dailyDiffs[j].diff < best.diff) {
+          best = dailyDiffs[j];
+        }
+        j++;
+      }
+      final m = best.date.month.toString().padLeft(2, '0');
+      final d = best.date.day.toString().padLeft(2, '0');
+      results.add(
+        ManhattanhengeDateMatch(
+          dateStr: '$m月$d日',
+          azimuthStr: '${best.az.toStringAsFixed(1)}°',
+          diffDeg: double.parse(best.diff.toStringAsFixed(2)),
+        ),
+      );
+      i = j;
+    } else {
+      i++;
+    }
+  }
+
+  return results;
+}
+
+String generateXSecOcclusionSummary(ForecastResult res) {
+  if (res.lcc >= 45) {
+    return '光路评估：低空（0-2km）低云偏厚（${res.lcc}%），地平线附近入射光线易被提前遮挡。';
+  }
+  if (res.aod > 0.35) {
+    return '光路评估：近地面气溶胶偏高（AOD ${res.aod.toStringAsFixed(2)}），低空散射较强，色彩饱和度可能受限。';
+  }
+  if (res.hcc >= 45 && res.lcc <= 25) {
+    return '光路评估：低空通透（低云 ${res.lcc}%），8km 高云反射区（${res.hcc}%）条件极佳，利于霞光漫反射铺开。';
+  }
+  if (res.hcc + res.mcc < 25) {
+    return '光路评估：高/中云层偏薄，入射光线无遮挡但缺乏反射载体。';
+  }
+  return '光路评估：高/中/低云分布较均衡，${res.eventNameCn}前后具备一定散射出彩空间。';
+}
+
+String computeReminderTimeLabel(String eventTime) {
+  final totalSec = _parseEventSeconds(eventTime);
+  final reminderMin = ((totalSec / 60).round() - 30);
+  return _formatHhMmFromMinutes(reminderMin);
+}

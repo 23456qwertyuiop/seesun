@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'models/forecast_models.dart';
 import 'services/meteo_service.dart';
+import 'services/preferences_service.dart';
 import 'services/sun_calculator.dart';
 import 'widgets/detailed_tab.dart';
 import 'widgets/home_tab.dart';
@@ -20,7 +22,30 @@ class SeesunApp extends StatefulWidget {
 }
 
 class _SeesunAppState extends State<SeesunApp> {
-  ThemeMode _themeMode = ThemeMode.dark;
+  ThemeMode _themeMode = ThemeMode.system;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadTheme();
+  }
+
+  Future<void> _loadTheme() async {
+    final saved = await PreferencesService.loadThemeMode();
+    if (mounted) {
+      setState(() => _themeMode = saved);
+    }
+  }
+
+  void _cycleThemeMode() {
+    final next = switch (_themeMode) {
+      ThemeMode.system => ThemeMode.dark,
+      ThemeMode.dark => ThemeMode.light,
+      ThemeMode.light => ThemeMode.system,
+    };
+    setState(() => _themeMode = next);
+    PreferencesService.saveThemeMode(next);
+  }
 
   ThemeData _buildTheme(Brightness brightness) {
     final isDark = brightness == Brightness.dark;
@@ -76,28 +101,6 @@ class _SeesunAppState extends State<SeesunApp> {
         color: outline,
         thickness: 1,
       ),
-      navigationBarTheme: NavigationBarThemeData(
-        backgroundColor: bg,
-        indicatorColor: isDark ? const Color(0xFF232328) : const Color(0xFFEAEAF0),
-        surfaceTintColor: Colors.transparent,
-        elevation: 0,
-        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
-        iconTheme: WidgetStateProperty.resolveWith((states) {
-          final selected = states.contains(WidgetState.selected);
-          return IconThemeData(
-            color: selected ? fg : muted,
-            size: 22,
-          );
-        }),
-        labelTextStyle: WidgetStateProperty.resolveWith((states) {
-          final selected = states.contains(WidgetState.selected);
-          return TextStyle(
-            fontSize: 11.5,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-            color: selected ? fg : muted,
-          );
-        }),
-      ),
     );
   }
 
@@ -110,25 +113,21 @@ class _SeesunAppState extends State<SeesunApp> {
       theme: _buildTheme(Brightness.light),
       darkTheme: _buildTheme(Brightness.dark),
       home: SeesunHomePage(
-        isDark: _themeMode == ThemeMode.dark,
-        onToggleTheme: () {
-          setState(() {
-            _themeMode = _themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
-          });
-        },
+        themeMode: _themeMode,
+        onCycleTheme: _cycleThemeMode,
       ),
     );
   }
 }
 
 class SeesunHomePage extends StatefulWidget {
-  final bool isDark;
-  final VoidCallback onToggleTheme;
+  final ThemeMode themeMode;
+  final VoidCallback onCycleTheme;
 
   const SeesunHomePage({
     super.key,
-    required this.isDark,
-    required this.onToggleTheme,
+    required this.themeMode,
+    required this.onCycleTheme,
   });
 
   @override
@@ -144,10 +143,15 @@ class _SeesunHomePageState extends State<SeesunHomePage> {
   String _currentCity = '上海';
   String _selectedEvent = 'set_1';
   String _selectedModel = 'EC';
+  List<String> _favoriteCities = ['上海', '杭州', '大理'];
+  bool _reminderEnabled = false;
+  String? _lastNotifiedEventKey;
 
   late ForecastResult _forecast;
   late List<DailyTrendPoint> _weeklyTrend;
   int _activeFetchId = 0;
+
+  Timer? _reminderTimer;
 
   final TextEditingController _cityController = TextEditingController();
   final FocusNode _cityFocusNode = FocusNode();
@@ -175,12 +179,33 @@ class _SeesunHomePageState extends State<SeesunHomePage> {
       heightMeters: 25,
       isSunrise: false,
     );
+    _loadSavedPreferences();
     _refreshForecast();
     _autoDetectLocation(isManual: false);
+    _reminderTimer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => _checkReminderWindow(),
+    );
+  }
+
+  Future<void> _loadSavedPreferences() async {
+    final savedCity = await PreferencesService.loadLastCity();
+    final savedModel = await PreferencesService.loadLastModel();
+    final savedFavs = await PreferencesService.loadFavorites();
+    final savedReminder = await PreferencesService.loadReminderEnabled();
+    if (!mounted) return;
+    setState(() {
+      _currentCity = savedCity;
+      _selectedModel = savedModel;
+      _favoriteCities = savedFavs;
+      _reminderEnabled = savedReminder;
+    });
+    _refreshForecast(overrideCity: savedCity);
   }
 
   @override
   void dispose() {
+    _reminderTimer?.cancel();
     _cityController.dispose();
     _cityFocusNode.dispose();
     _lonController.dispose();
@@ -190,6 +215,32 @@ class _SeesunHomePageState extends State<SeesunHomePage> {
     super.dispose();
   }
 
+  void _checkReminderWindow() {
+    if (!_reminderEnabled || !mounted || _forecast.quality < 0.8) return;
+    final isTomorrow = _forecast.eventCode.endsWith('2');
+    if (isTomorrow) return;
+
+    final now = DateTime.now();
+    final parts = _forecast.eventTime.split(':');
+    final h = parts.isNotEmpty ? (int.tryParse(parts[0]) ?? 17) : 17;
+    final m = parts.length > 1 ? (int.tryParse(parts[1]) ?? 0) : 0;
+    final target = DateTime(now.year, now.month, now.day, h, m);
+    final minutesLeft = target.difference(now).inMinutes;
+
+    final key = '${_forecast.cityName}_${_forecast.eventCode}_${now.year}-${now.month}-${now.day}';
+    if (minutesLeft <= 30 && minutesLeft >= 0 && _lastNotifiedEventKey != key) {
+      _lastNotifiedEventKey = key;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '火烧云提醒：${_forecast.cityName} 距离${_forecast.eventNameCn}还有 $minutesLeft 分钟，预计 ${_forecast.qualityTag} (${_forecast.quality.toStringAsFixed(2)})！',
+          ),
+          duration: const Duration(seconds: 6),
+        ),
+      );
+    }
+  }
+
   void _refreshForecast({String? overrideCity}) {
     final queryCity = (overrideCity ?? _cityController.text.trim()).isNotEmpty
         ? (overrideCity ?? _cityController.text.trim())
@@ -197,6 +248,9 @@ class _SeesunHomePageState extends State<SeesunHomePage> {
 
     final res = computeForecast(queryCity, _selectedEvent, _selectedModel);
     final isSunrise = _selectedEvent.startsWith('rise');
+    PreferencesService.saveLastCity(res.cityName);
+    PreferencesService.saveLastModel(_selectedModel);
+
     setState(() {
       _currentCity = res.cityName;
       _forecast = res;
@@ -229,6 +283,7 @@ class _SeesunHomePageState extends State<SeesunHomePage> {
         }
         _recalculateLab();
       });
+      _checkReminderWindow();
     });
 
     MeteoService.fetchWeeklyTrend(
@@ -265,8 +320,27 @@ class _SeesunHomePageState extends State<SeesunHomePage> {
     } else {
       setState(() {
         _isLocating = false;
-        _geoStatusText = '默认位置: 上海';
+        _geoStatusText = '默认位置: $_currentCity';
       });
+    }
+  }
+
+  void _toggleFavorite(String cityName) {
+    setState(() {
+      if (_favoriteCities.contains(cityName)) {
+        _favoriteCities = _favoriteCities.where((c) => c != cityName).toList();
+      } else {
+        _favoriteCities = [..._favoriteCities, cityName];
+      }
+    });
+    PreferencesService.saveFavorites(_favoriteCities);
+  }
+
+  void _toggleReminder(bool enabled) {
+    setState(() => _reminderEnabled = enabled);
+    PreferencesService.saveReminderEnabled(enabled);
+    if (enabled) {
+      _checkReminderWindow();
     }
   }
 
@@ -295,9 +369,18 @@ class _SeesunHomePageState extends State<SeesunHomePage> {
     }
   }
 
+  (IconData, String) _themeButtonMeta() {
+    return switch (widget.themeMode) {
+      ThemeMode.system => (Icons.brightness_auto_outlined, '跟随系统'),
+      ThemeMode.dark => (Icons.dark_mode_outlined, '纯黑'),
+      ThemeMode.light => (Icons.light_mode_outlined, '纯白'),
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final (themeIcon, themeLabel) = _themeButtonMeta();
 
     return Scaffold(
       extendBody: true,
@@ -329,12 +412,9 @@ class _SeesunHomePageState extends State<SeesunHomePage> {
           Padding(
             padding: const EdgeInsets.only(right: 12),
             child: OutlinedButton.icon(
-              onPressed: widget.onToggleTheme,
-              icon: Icon(
-                widget.isDark ? Icons.dark_mode_outlined : Icons.light_mode_outlined,
-                size: 16,
-              ),
-              label: Text(widget.isDark ? '纯黑' : '纯白', style: const TextStyle(fontSize: 12)),
+              onPressed: widget.onCycleTheme,
+              icon: Icon(themeIcon, size: 16),
+              label: Text(themeLabel, style: const TextStyle(fontSize: 12)),
               style: OutlinedButton.styleFrom(
                 visualDensity: VisualDensity.compact,
                 padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -379,6 +459,8 @@ class _SeesunHomePageState extends State<SeesunHomePage> {
                       cityController: _cityController,
                       cityFocusNode: _cityFocusNode,
                       forecast: _forecast,
+                      favoriteCities: _favoriteCities,
+                      reminderEnabled: _reminderEnabled,
                       onLocate: () => _autoDetectLocation(isManual: true),
                       onEventChanged: (ev) {
                         _selectedEvent = ev;
@@ -397,6 +479,8 @@ class _SeesunHomePageState extends State<SeesunHomePage> {
                         _cityController.text = city;
                         _refreshForecast(overrideCity: city);
                       },
+                      onToggleFavorite: _toggleFavorite,
+                      onToggleReminder: _toggleReminder,
                       onSwitchTab: _switchTab,
                     ),
                   1 => DetailedTab(
